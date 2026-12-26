@@ -19,20 +19,24 @@ from astrbot_plugin_memory_companion.core.store import MemoryStore
 from astrbot_plugin_memory_companion.core.visibility import VisibilityPolicy
 
 
-def _policy() -> VisibilityPolicy:
+def _policy(*, allow_group_public_in_private: bool = False) -> VisibilityPolicy:
     return VisibilityPolicy(
         allow_self_timeline_everywhere=True,
-        allow_group_public_in_private=False,
+        allow_group_public_in_private=allow_group_public_in_private,
         hide_pending_review=True,
         include_raw_events=False,
         enable_acl_rules=False,
     )
 
 
-def _engine(store: MemoryStore) -> RetrievalEngine:
+def _engine(
+    store: MemoryStore,
+    *,
+    allow_group_public_in_private: bool = False,
+) -> RetrievalEngine:
     return RetrievalEngine(
         store,
-        _policy(),
+        _policy(allow_group_public_in_private=allow_group_public_in_private),
         retrieval_mode="basic",
         embedding_enabled=False,
         knowledge_graph_enabled=False,
@@ -48,6 +52,17 @@ def _group_ctx(user_id: str = "u1") -> SessionContext:
         user_id=user_id,
         bot_id="b1",
         message_text="嗯",
+    )
+
+
+def _private_ctx(user_id: str = "u1", message_text: str = "我今天想喝无糖拿铁") -> SessionContext:
+    return SessionContext(
+        session_id=f"qq:FriendMessage:{user_id}",
+        scope="private",
+        platform="qq",
+        user_id=user_id,
+        bot_id="b1",
+        message_text=message_text,
     )
 
 
@@ -145,6 +160,103 @@ class GroupRecallFloorTests(_StoreCase):
         self.assertTrue(results)
         self.assertEqual(1, len(slots.get("user_profile", [])))
         self.assertEqual("birthday-1", slots["user_profile"][0].memory.id)
+
+
+class PrivateMemoryAssociationTests(_StoreCase):
+    async def test_private_chat_gets_other_person_public_association(self) -> None:
+        await self.store.insert_memory(
+            _record(
+                id="other-public",
+                memory_type="conversation_summary",
+                subject=EntityRef(kind="user", id="u2", name="小明"),
+                object=EntityRef(kind="group", id="g1", name="群"),
+                content="小明说他最近喜欢喝无糖拿铁。",
+                metadata={"associations": [{"cue": "无糖拿铁", "content": "小明喜欢无糖拿铁"}]},
+            )
+        )
+        await self.store.insert_memory(
+            _record(
+                id="other-private",
+                memory_type="user_profile",
+                subject=EntityRef(kind="user", id="u2", name="小明"),
+                scope="private",
+                group_id="",
+                session_id="qq:FriendMessage:u2",
+                visibility="private_pair",
+                content="小明私聊里说他也喜欢无糖拿铁。",
+            )
+        )
+        await self.store.insert_memory(
+            _record(
+                id="self-public",
+                memory_type="user_profile",
+                subject=EntityRef(kind="user", id="u1", name="阿灰"),
+                content="阿灰喜欢喝无糖拿铁。",
+            )
+        )
+        engine = _engine(self.store, allow_group_public_in_private=True)
+        results, _blocked, slots = await engine.search_by_slots(
+            "我今天想喝无糖拿铁",
+            _private_ctx(),
+            slot_limits={"memory_association": 1, "stable_memory": 2},
+            total_limit=3,
+        )
+        self.assertTrue(results)
+        association = slots.get("memory_association", [])
+        self.assertEqual(1, len(association))
+        item = association[0]
+        self.assertEqual("other-public", item.memory.id)
+        self.assertIn("另一个人的群公开记忆", item.memory.content)
+        self.assertIn("memory_association", item.memory.tags)
+        self.assertEqual("other-public", item.memory.id)
+
+    async def test_private_association_requires_group_public_switch(self) -> None:
+        await self.store.insert_memory(
+            _record(
+                id="other-public",
+                subject=EntityRef(kind="user", id="u2", name="小明"),
+                content="小明喜欢喝无糖拿铁。",
+            )
+        )
+        engine = _engine(self.store)
+        results, _blocked, slots = await engine.search_by_slots(
+            "无糖拿铁",
+            _private_ctx(),
+            slot_limits={"memory_association": 1, "stable_memory": 2},
+            total_limit=3,
+        )
+        self.assertEqual([], slots.get("memory_association", []))
+        self.assertFalse(any(item.memory.id == "other-public" for item in results))
+
+    async def test_private_association_is_not_added_in_group_scope(self) -> None:
+        await self.store.insert_memory(
+            _record(
+                id="other-public",
+                subject=EntityRef(kind="user", id="u2", name="小明"),
+                content="小明喜欢喝无糖拿铁。",
+            )
+        )
+        engine = _engine(self.store, allow_group_public_in_private=True)
+        _results, _blocked, slots = await engine.search_by_slots(
+            "无糖拿铁",
+            _group_ctx(),
+            slot_limits={"memory_association": 1, "stable_memory": 2},
+            total_limit=3,
+        )
+        self.assertEqual([], slots.get("memory_association", []))
+
+    def test_private_slot_limits_and_injection_section_expose_association(self) -> None:
+        service = MemoryCompanionService(
+            context=None,
+            config={"retrieval": {"embedding_enabled": False}, "source_semantic": {"enabled": False}},
+            plugin_root=ROOT,
+            data_dir=Path(self._tmp.name),
+        )
+        self.addCleanup(service.close)
+        self.assertEqual(1, service._slot_limits(6, scope="private").get("memory_association"))
+        self.assertNotIn("memory_association", service._slot_limits(6, scope="group"))
+        sections = service._slot_sections({"memory_association": [object()]})
+        self.assertEqual([("memory_association", sections[0][1])], sections)
 
 
 class ShareableWriteAndBackfillTests(_StoreCase):
